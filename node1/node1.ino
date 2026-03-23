@@ -11,14 +11,18 @@
 #define SENSOR_TX_PIN 17
 #define SENSOR_BAUD 9600
 
+// 环境数据正常上报周期：30 秒
 #define SEND_INTERVAL_MS 30000UL
 
+// UART2 连接 RP2040-LoRa，Serial1 连接环境传感器
 HardwareSerial LORA(2);
 DFRobot_EnvironmentalSensor environment(SEN050X_DEFAULT_DEVICE_ADDRESS, &Serial1);
 
+// 报文序号和发送时间戳，用于非阻塞定时发送
 static uint32_t g_seq = 0;
 static unsigned long g_lastSendMs = 0;
 
+// 预留的告警等级，后续可直接扩展烟雾/火情逻辑
 enum AlarmState : uint8_t {
   ALARM_NORMAL = 0,
   ALARM_SUSPECT = 1,
@@ -26,6 +30,7 @@ enum AlarmState : uint8_t {
   ALARM_CRITICAL = 3
 };
 
+// 当前节点采集到的一组环境数据
 struct EnvData {
   float tempC;
   float humidity;
@@ -35,6 +40,11 @@ struct EnvData {
   float elevation;
 };
 
+static bool isFiniteValue(float value) {
+  return !isnan(value) && !isinf(value);
+}
+
+// 计算 payload 的 XOR 校验和，网关收到后会用同样方法校验
 static uint8_t calcXorChecksum(const char *payload) {
   uint8_t cs = 0;
   while (*payload) {
@@ -44,16 +54,50 @@ static uint8_t calcXorChecksum(const char *payload) {
   return cs;
 }
 
-static bool isValidReading(const EnvData &data) {
-  if (isnan(data.tempC) || data.tempC < -40.0f || data.tempC > 85.0f) return false;
-  if (isnan(data.humidity) || data.humidity < 0.0f || data.humidity > 100.0f) return false;
-  if (isnan(data.uv) || data.uv < 0.0f) return false;
-  if (isnan(data.light) || data.light < 0.0f) return false;
-  if (isnan(data.pressure) || data.pressure < 300.0f || data.pressure > 1200.0f) return false;
-  if (isnan(data.elevation) || data.elevation < -500.0f || data.elevation > 10000.0f) return false;
-  return true;
+// 核心字段必须合法；非核心字段异常时回退为 0，避免整包丢弃
+static bool validateAndNormalizeData(EnvData &data) {
+  bool coreOk = true;
+
+  if (!isFiniteValue(data.tempC) || data.tempC < -40.0f || data.tempC > 85.0f) {
+    Serial.print("Invalid temperature: ");
+    Serial.println(data.tempC);
+    coreOk = false;
+  }
+
+  if (!isFiniteValue(data.humidity) || data.humidity < 0.0f || data.humidity > 100.0f) {
+    Serial.print("Invalid humidity: ");
+    Serial.println(data.humidity);
+    coreOk = false;
+  }
+
+  if (!isFiniteValue(data.pressure) || data.pressure < 300.0f || data.pressure > 1200.0f) {
+    Serial.print("Invalid pressure: ");
+    Serial.println(data.pressure);
+    coreOk = false;
+  }
+
+  if (!isFiniteValue(data.uv) || data.uv < 0.0f) {
+    Serial.print("Invalid UV, fallback to 0: ");
+    Serial.println(data.uv);
+    data.uv = 0.0f;
+  }
+
+  if (!isFiniteValue(data.light) || data.light < 0.0f) {
+    Serial.print("Invalid light, fallback to 0: ");
+    Serial.println(data.light);
+    data.light = 0.0f;
+  }
+
+  if (!isFiniteValue(data.elevation) || data.elevation < -500.0f || data.elevation > 10000.0f) {
+    Serial.print("Invalid elevation, fallback to 0: ");
+    Serial.println(data.elevation);
+    data.elevation = 0.0f;
+  }
+
+  return coreOk;
 }
 
+// 从传感器读取一组数据，并打印调试信息方便定位异常字段
 static bool readEnvironmentData(EnvData &data) {
   data.tempC = environment.getTemperature(TEMP_C);
   data.humidity = environment.getHumidity();
@@ -62,9 +106,17 @@ static bool readEnvironmentData(EnvData &data) {
   data.pressure = environment.getAtmospherePressure(HPA);
   data.elevation = environment.getElevation();
 
-  return isValidReading(data);
+  Serial.print("temp="); Serial.println(data.tempC);
+  Serial.print("humidity="); Serial.println(data.humidity);
+  Serial.print("uv="); Serial.println(data.uv);
+  Serial.print("light="); Serial.println(data.light);
+  Serial.print("pressure="); Serial.println(data.pressure);
+  Serial.print("elevation="); Serial.println(data.elevation);
+
+  return validateAndNormalizeData(data);
 }
 
+// 传感器状态位，bit0 表示本轮读取失败
 static uint8_t buildSensorStatus(bool readOk) {
   uint8_t status = 0;
   if (!readOk) {
@@ -73,6 +125,7 @@ static uint8_t buildSensorStatus(bool readOk) {
   return status;
 }
 
+// 第一版先用简单温度阈值做本地预警占位
 static uint8_t evaluateAlarmState(const EnvData &data) {
   if (data.tempC >= 50.0f) {
     return ALARM_SUSPECT;
@@ -80,6 +133,7 @@ static uint8_t evaluateAlarmState(const EnvData &data) {
   return ALARM_NORMAL;
 }
 
+// 将环境数据打包成 $ENV,...*CS\n 文本报文发送给 LoRa 模块
 static void sendEnvironmentFrame(const EnvData &data, uint8_t alarmState, uint8_t sensorStatus) {
   char payload[160];
   char frame[176];
@@ -115,6 +169,7 @@ static void sendEnvironmentFrame(const EnvData &data, uint8_t alarmState, uint8_
 }
 
 void setup() {
+  // Serial: USB 调试串口；Serial1: 传感器串口；LORA(UART2): LoRa 串口
   Serial.begin(115200);
   Serial1.begin(SENSOR_BAUD, SERIAL_8N1, SENSOR_RX_PIN, SENSOR_TX_PIN);
   LORA.begin(LORA_BAUD, SERIAL_8N1, LORA_RX_PIN, LORA_TX_PIN);
@@ -146,6 +201,7 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
+  // 非阻塞定时采集和发送，便于后面继续加入 GPS、烟雾等任务
   if (now - g_lastSendMs >= SEND_INTERVAL_MS) {
     g_lastSendMs = now;
 
@@ -161,8 +217,8 @@ void loop() {
     }
   }
 
-  // Future expansion:
-  // 1. GPS polling
-  // 2. Smoke sensor sampling
-  // 3. Downlink command handling
+  // 预留扩展：
+  // 1. GPS 轮询
+  // 2. 烟雾传感器采样
+  // 3. 下行命令处理
 }

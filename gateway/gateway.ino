@@ -7,9 +7,11 @@
 char ssid[] = "LoRa_Gateway_R4";
 char pass[] = "12345678";
 
+// SoftwareSerial 与 RP2040-LoRa 模块通信，UNO R4 负责开 AP 和网页展示
 SoftwareSerial loRaSerial(2, 3); // RX=2, TX=3
 WiFiServer server(80);
 
+// 网关当前缓存的一份节点数据
 struct NodeData {
   bool valid;
   char type[8];
@@ -30,9 +32,14 @@ struct NodeData {
 
 NodeData node = {false, "ENV", "--", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "Waiting for data..."};
 
+// 串口逐字节接收缓存，按换行符切分一整帧
 static char inputLine[200];
 static size_t inputPos = 0;
 
+// 调试开关：为 true 时会打印更多串口收发细节
+static const bool DEBUG_LORA = true;
+
+// 将十六进制字符转换为数值，用于解析校验和
 static uint8_t fromHexChar(char c) {
   if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
   c = (char)toupper((unsigned char)c);
@@ -40,6 +47,7 @@ static uint8_t fromHexChar(char c) {
   return 0xFF;
 }
 
+// 解析两位十六进制字符串，例如 "AB" -> 0xAB
 static bool parseHexByte(const char *s, uint8_t &value) {
   uint8_t hi = fromHexChar(s[0]);
   uint8_t lo = fromHexChar(s[1]);
@@ -48,6 +56,7 @@ static bool parseHexByte(const char *s, uint8_t &value) {
   return true;
 }
 
+// 与节点端一致的 XOR 校验算法
 static uint8_t calcXorChecksum(const char *payload) {
   uint8_t cs = 0;
   while (*payload) {
@@ -57,7 +66,8 @@ static uint8_t calcXorChecksum(const char *payload) {
   return cs;
 }
 
-static const char* alarmText(uint8_t alarm) {
+// 将告警数值转成网页上可读的文本
+static const char *alarmText(uint8_t alarm) {
   switch (alarm) {
     case 0: return "NORMAL";
     case 1: return "SUSPECT";
@@ -67,11 +77,13 @@ static const char* alarmText(uint8_t alarm) {
   }
 }
 
+// 90 秒内收到过该节点数据，就视为在线
 static bool isNodeOnline() {
   if (!node.valid) return false;
   return (millis() - node.lastRxMs) <= 90000UL;
 }
 
+// 解析 ENV 业务报文字段，并写入网关当前缓存
 static bool parseEnvPayload(char *payload) {
   char *fields[12];
   int count = 0;
@@ -83,10 +95,18 @@ static bool parseEnvPayload(char *payload) {
   }
 
   if (count != 12) {
+    if (DEBUG_LORA) {
+      Serial.print("ENV field count mismatch: ");
+      Serial.println(count);
+    }
     return false;
   }
 
   if (strcmp(fields[0], "ENV") != 0) {
+    if (DEBUG_LORA) {
+      Serial.print("Unsupported packet type: ");
+      Serial.println(fields[0]);
+    }
     return false;
   }
 
@@ -96,38 +116,77 @@ static bool parseEnvPayload(char *payload) {
   strncpy(node.nodeID, fields[1], sizeof(node.nodeID) - 1);
   node.nodeID[sizeof(node.nodeID) - 1] = '\0';
 
-  node.seq     = strtoul(fields[2], NULL, 10);
+  node.seq = strtoul(fields[2], NULL, 10);
   node.uptimeS = strtoul(fields[3], NULL, 10);
-  node.temp    = (float)atof(fields[4]);
-  node.humi    = (float)atof(fields[5]);
-  node.uv      = (float)atof(fields[6]);
-  node.light   = (float)atof(fields[7]);
-  node.press   = (float)atof(fields[8]);
-  node.elev    = (float)atof(fields[9]);
-  node.alarm   = (uint8_t)strtoul(fields[10], NULL, 10);
-  node.status  = (uint8_t)strtoul(fields[11], NULL, 10);
+  node.temp = (float)atof(fields[4]);
+  node.humi = (float)atof(fields[5]);
+  node.uv = (float)atof(fields[6]);
+  node.light = (float)atof(fields[7]);
+  node.press = (float)atof(fields[8]);
+  node.elev = (float)atof(fields[9]);
+  node.alarm = (uint8_t)strtoul(fields[10], NULL, 10);
+  node.status = (uint8_t)strtoul(fields[11], NULL, 10);
   node.lastRxMs = millis();
   node.valid = true;
+
+  if (DEBUG_LORA) {
+    Serial.print("Parsed ENV from node ");
+    Serial.print(node.nodeID);
+    Serial.print(", seq=");
+    Serial.println(node.seq);
+  }
 
   return true;
 }
 
+// 解析一整帧 LoRa 文本报文：$payload*CS
 static bool parseFrame(char *frame) {
+  // 某些串口桥接输出会在业务报文前附带前缀，例如：
+  // "732b: $ENV,01,...*5B"
+  // 这里主动截取第一个 '$' 开始的内容，兼容这类前缀。
+  char *start = strchr(frame, '$');
+  if (start != NULL && start != frame) {
+    if (DEBUG_LORA) {
+      Serial.print("Trim prefix: ");
+      Serial.println(frame);
+      Serial.print("Use payload frame: ");
+      Serial.println(start);
+    }
+    frame = start;
+  }
+
+  if (DEBUG_LORA) {
+    Serial.print("Frame in: ");
+    Serial.println(frame);
+  }
+
   if (frame[0] != '$') {
+    if (DEBUG_LORA) {
+      Serial.println("Frame rejected: missing '$'");
+    }
     return false;
   }
 
   char *star = strchr(frame, '*');
   if (star == NULL) {
+    if (DEBUG_LORA) {
+      Serial.println("Frame rejected: missing '*'");
+    }
     return false;
   }
 
   if (strlen(star + 1) < 2) {
+    if (DEBUG_LORA) {
+      Serial.println("Frame rejected: checksum too short");
+    }
     return false;
   }
 
   uint8_t recvCs = 0;
   if (!parseHexByte(star + 1, recvCs)) {
+    if (DEBUG_LORA) {
+      Serial.println("Frame rejected: checksum is not hex");
+    }
     return false;
   }
 
@@ -135,7 +194,21 @@ static bool parseFrame(char *frame) {
   char *payload = frame + 1;
 
   uint8_t calcCs = calcXorChecksum(payload);
+  if (DEBUG_LORA) {
+    Serial.print("Payload: ");
+    Serial.println(payload);
+    Serial.print("Checksum recv=0x");
+    if (recvCs < 16) Serial.print('0');
+    Serial.print(recvCs, HEX);
+    Serial.print(", calc=0x");
+    if (calcCs < 16) Serial.print('0');
+    Serial.println(calcCs, HEX);
+  }
+
   if (calcCs != recvCs) {
+    if (DEBUG_LORA) {
+      Serial.println("Frame rejected: checksum mismatch");
+    }
     return false;
   }
 
@@ -149,9 +222,21 @@ static bool parseFrame(char *frame) {
   return parseEnvPayload(payloadCopy);
 }
 
+// 从 LoRa 串口逐字节收数据，收到换行后再做整帧解析和校验
 static void handleLoRaSerial() {
   while (loRaSerial.available()) {
     char c = (char)loRaSerial.read();
+
+    if (DEBUG_LORA) {
+      Serial.print("RX char: ");
+      if (c == '\n') {
+        Serial.println("\\n");
+      } else if (c == '\r') {
+        Serial.println("\\r");
+      } else {
+        Serial.println(c);
+      }
+    }
 
     if (c == '\r') {
       continue;
@@ -172,6 +257,8 @@ static void handleLoRaSerial() {
           Serial.print("Invalid frame: ");
           Serial.println(inputLine);
         }
+      } else if (DEBUG_LORA) {
+        Serial.println("Empty line received");
       }
 
       inputPos = 0;
@@ -181,11 +268,15 @@ static void handleLoRaSerial() {
     if (inputPos < sizeof(inputLine) - 1) {
       inputLine[inputPos++] = c;
     } else {
+      if (DEBUG_LORA) {
+        Serial.println("Frame buffer overflow, drop current frame");
+      }
       inputPos = 0;
     }
   }
 }
 
+// 提供给网页脚本轮询的 JSON 接口
 static void sendJsonData(WiFiClient &client) {
   client.println("HTTP/1.1 200 OK");
   client.println("Content-Type: application/json; charset=utf-8");
@@ -222,6 +313,7 @@ static void sendJsonData(WiFiClient &client) {
   client.print("}");
 }
 
+// 返回主网页，页面通过定时 fetch('/data') 自动刷新
 static void sendMainPage(WiFiClient &client) {
   client.println("HTTP/1.1 200 OK");
   client.println("Content-type:text/html; charset=utf-8");
@@ -322,6 +414,7 @@ static void sendMainPage(WiFiClient &client) {
 }
 
 void setup() {
+  // 开启串口调试、LoRa 串口和 WiFi AP
   Serial.begin(115200);
   loRaSerial.begin(9600);
 
@@ -333,9 +426,11 @@ void setup() {
 
   server.begin();
   Serial.println("AP ready: 192.168.4.1");
+  Serial.println("Gateway debug enabled, waiting for LoRa data...");
 }
 
 void loop() {
+  // 先处理节点上报的数据，再处理浏览器请求
   handleLoRaSerial();
 
   WiFiClient client = server.available();
