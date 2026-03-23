@@ -13,6 +13,8 @@
 
 // 环境数据正常上报周期：30 秒
 #define SEND_INTERVAL_MS 30000UL
+// 节点 2 启动后首次发送延迟：20 秒，便于与节点 1 错峰
+#define INITIAL_SEND_DELAY_MS 20000UL
 
 // UART2 连接 RP2040-LoRa，Serial1 连接环境传感器
 HardwareSerial LORA(2);
@@ -21,6 +23,7 @@ DFRobot_EnvironmentalSensor environment(SEN050X_DEFAULT_DEVICE_ADDRESS, &Serial1
 // 报文序号和发送时间戳，用于非阻塞定时发送
 static uint32_t g_seq = 0;
 static unsigned long g_lastSendMs = 0;
+static bool g_firstSendDone = false;
 
 // 预留的告警等级，后续可直接扩展烟雾/火情逻辑
 enum AlarmState : uint8_t {
@@ -196,14 +199,17 @@ void setup() {
   }
 
   Serial.println("Sensor init OK");
+  Serial.println("Node 02 first send delay: 20s");
 }
 
 void loop() {
   unsigned long now = millis();
+  unsigned long targetInterval = g_firstSendDone ? SEND_INTERVAL_MS : INITIAL_SEND_DELAY_MS;
 
   // 非阻塞定时采集和发送，便于后面继续加入 GPS、烟雾等任务
-  if (now - g_lastSendMs >= SEND_INTERVAL_MS) {
+  if (now - g_lastSendMs >= targetInterval) {
     g_lastSendMs = now;
+    g_firstSendDone = true;
 
     EnvData data;
     bool readOk = readEnvironmentData(data);
